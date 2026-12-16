@@ -17,14 +17,27 @@ function saveSettings() {
 function bodyText(item) {
   return new Promise((res, rej) => item.body.getAsync(Office.CoercionType.Text, r => r.status === Office.AsyncResultStatus.Succeeded ? res(r.value) : rej(new Error(r.error?.message || "Couldn't read the email"))));
 }
+const isCompose = () => { const it = Office.context.mailbox.item; return !!it && typeof it.subject === "object" && typeof it.subject.getAsync === "function"; };
+const getAsyncP = obj => new Promise((res) => obj.getAsync(r => res(r.status === Office.AsyncResultStatus.Succeeded ? r.value : null)));
 async function openEmail() {
   const item = Office.context.mailbox.item;
   if (!item) throw new Error("Open an email first.");
+  if (isCompose()) {
+    // drafts / replies: the body holds what's written so far plus the quoted thread below it
+    const subject = await getAsyncP(item.subject) || "";
+    const to = ((await getAsyncP(item.to)) || []).map(t => `${t.displayName} <${t.emailAddress}>`).join(", ");
+    const body = (await bodyText(item)).trim();
+    return `(This is a draft I'm writing. Anything above the quoted thread is my draft so far.)\nSubject: ${subject}\nTo: ${to}\n\n${body}`.slice(0, 60000);
+  }
   const from = item.from ? `${item.from.displayName} <${item.from.emailAddress}>` : "";
   const to = (item.to || []).map(t => `${t.displayName} <${t.emailAddress}>`).join(", ");
   const when = item.dateTimeCreated ? new Date(item.dateTimeCreated).toString() : "";
   const body = (await bodyText(item)).trim();
   return `Subject: ${item.subject || ""}\nFrom: ${from}\nTo: ${to}\nDate: ${when}\n\n${body}`.slice(0, 60000);
+}
+function insertIntoDraft(html) {
+  return new Promise((res, rej) => Office.context.mailbox.item.body.prependAsync(html, { coercionType: Office.CoercionType.Html },
+    r => r.status === Office.AsyncResultStatus.Succeeded ? res() : rej(new Error(r.error?.message || "Couldn't insert"))));
 }
 
 // ---------- Claude ----------
@@ -124,18 +137,23 @@ async function onReply() {
   try {
     const text = await draftReply(await openEmail(), $("instr").value.trim());
     const out = el("textarea", { value: text });
-    const msg = el("p", { class: "muted" }, "Edit here if you like, then open it as a reply. You press Send yourself.");
+    const msg = el("p", { class: "muted" }, isCompose() ? "Edit here if you like, then insert it. You press Send yourself." : "Edit here if you like, then open it as a reply. You press Send yourself.");
+    const toHtml = () => escHtml(out.value).split(/\n/).map(l => l ? `<div>${l}</div>` : "<div><br></div>").join("") + "<div><br></div>";
+    const actions = isCompose()
+      ? [el("button", { class: "primary", onclick: async () => {
+          try { await insertIntoDraft(toHtml()); msg.textContent = "Added to the top of your draft. Review it, then press Send yourself."; }
+          catch (e) { msg.textContent = String(e.message || e); }
+        } }, "Insert into draft")]
+      : [el("button", { class: "primary", onclick: () => {
+          Office.context.mailbox.item.displayReplyForm({ htmlBody: toHtml() });
+          msg.textContent = "Opened as a reply. Review it, then press Send yourself.";
+        } }, "Open as reply"),
+        el("button", { onclick: () => {
+          Office.context.mailbox.item.displayReplyAllForm({ htmlBody: toHtml() });
+          msg.textContent = "Opened as reply all. Review it, then press Send yourself.";
+        } }, "Reply all")];
     show(out, el("div", { class: "row" },
-      el("button", { class: "primary", onclick: () => {
-        const html = escHtml(out.value).split(/\n/).map(l => l ? `<div>${l}</div>` : "<div><br></div>").join("");
-        Office.context.mailbox.item.displayReplyForm({ htmlBody: html });
-        msg.textContent = "Opened as a reply. Review it, then press Send yourself.";
-      } }, "Open as reply"),
-      el("button", { onclick: () => {
-        const html = escHtml(out.value).split(/\n/).map(l => l ? `<div>${l}</div>` : "<div><br></div>").join("");
-        Office.context.mailbox.item.displayReplyAllForm({ htmlBody: html });
-        msg.textContent = "Opened as reply all. Review it, then press Send yourself.";
-      } }, "Reply all"),
+      ...actions,
       el("button", { onclick: async () => { out.select(); try { await navigator.clipboard.writeText(out.value); } catch { document.execCommand("copy"); } msg.textContent = "Copied."; } }, "Copy"),
       el("button", { onclick: onReply }, "Redo")), msg);
   } catch (e) { show(el("p", { class: "err" }, String(e.message || e))); }
